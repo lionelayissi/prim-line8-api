@@ -8,6 +8,9 @@ const baseUrl = "https://prim.iledefrance-mobilites.fr/marketplace";
 
 let passageCache;
 let passageCacheTime = 0;
+const stationCache = new Map();
+let navitiaQueue = Promise.resolve();
+let lastNavitiaRequest = 0;
 
 function sendJson(response, status, data) {
   response.writeHead(status, {
@@ -39,10 +42,33 @@ async function prim(path, params = {}, useNavitia = false) {
     if (value !== undefined && value !== "") url.searchParams.set(key, value);
   }
 
-  const response = await fetch(url, {
-    headers: { Accept: "application/json", apikey: apiKey },
-  });
-  if (!response.ok) throw new Error(`PRIM ${path} : code ${response.status}`);
+  const options = { headers: { Accept: "application/json", apikey: apiKey } };
+  let response;
+
+  if (useNavitia) {
+    let release;
+    const previous = navitiaQueue;
+    navitiaQueue = new Promise((resolve) => { release = resolve; });
+    await previous;
+
+    const wait = Math.max(0, 250 - (Date.now() - lastNavitiaRequest));
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    lastNavitiaRequest = Date.now();
+
+    try {
+      response = await fetch(url, options);
+    } finally {
+      release();
+    }
+  } else {
+    response = await fetch(url, options);
+  }
+
+  if (!response.ok) {
+    const retryAfter = response.headers.get("retry-after");
+    const extra = retryAfter ? ` (réessaie après ${retryAfter} s)` : "";
+    throw new Error(`PRIM ${path} : code ${response.status}${extra}`);
+  }
   return response.json();
 }
 
@@ -212,6 +238,10 @@ function formatIncidents(data, stationId) {
 }
 
 async function stationInfo(name) {
+  const cacheKey = clean(name);
+  const cached = stationCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) return cached.data;
+
   const station = await findStation(name);
   const stationUri = `stop_areas%2F${encodeURIComponent(station.id)}`;
 
@@ -248,7 +278,7 @@ async function stationInfo(name) {
       message: result.reason?.message || "La source n'a pas répondu.",
     }));
 
-  return {
+  const result = {
     line: "8",
     station: {
       name: station.name,
@@ -273,6 +303,11 @@ async function stationInfo(name) {
     erreursDeSources: dataErrors,
     note: "Les informations d’accès et d’équipement dépendent du détail publié par PRIM/Navitia. Les incidents sont limités à la ligne 8 et à cette station lorsque la source établit ce lien.",
   };
+
+  if (!dataErrors.some((item) => item.message.includes("code 429"))) {
+    stationCache.set(cacheKey, { data: result, expiresAt: Date.now() + 60_000 });
+  }
+  return result;
 }
 
 const server = http.createServer(async (request, response) => {
