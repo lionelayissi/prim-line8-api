@@ -35,6 +35,56 @@ function clean(value) {
     .toLowerCase();
 }
 
+function stationKey(value) {
+  return clean(value).replace(/[’'‐‑‒–—-]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+const officialLine8Transfers = [
+  ["Balard", [["T2", "Tramway", "liaison à pied", "Suzanne Lenglen"], ["T3a", "Tramway"]]],
+  ["La Motte-Picquet-Grenelle", [["6", "Métro"], ["10", "Métro"]]],
+  ["Invalides", [["13", "Métro"], ["C", "RER"]]],
+  ["Concorde", [["1", "Métro"], ["12", "Métro"]]],
+  ["Madeleine", [["12", "Métro"], ["14", "Métro"]]],
+  ["Opéra", [["3", "Métro"], ["7", "Métro"], ["A", "RER", "liaison à pied", "Auber"]]],
+  ["Richelieu-Drouot", [["9", "Métro"]]],
+  ["Grands Boulevards", [["9", "Métro"]]],
+  ["Bonne Nouvelle", [["9", "Métro"]]],
+  ["Strasbourg-Saint-Denis", [["4", "Métro"], ["9", "Métro"]]],
+  ["République", [["3", "Métro"], ["5", "Métro"], ["9", "Métro"], ["11", "Métro"]]],
+  ["Bastille", [["1", "Métro"], ["5", "Métro"]]],
+  ["Reuilly-Diderot", [["1", "Métro"]]],
+  ["Daumesnil", [["6", "Métro"]]],
+  ["Porte Dorée", [["T3a", "Tramway"]]],
+  ["Porte de Charenton", [["T3a", "Tramway"]]],
+  ["Créteil-Université", [["Tvm", "Bus"]]],
+].map(([station, lines]) => [stationKey(station), lines]);
+
+function addOfficialTransfers(stationName, lines) {
+  const result = [...lines];
+  const entries = officialLine8Transfers.find(([name]) => name === stationKey(stationName))?.[1] || [];
+
+  for (const [code, mode, liaison, transferStation] of entries) {
+    const key = `${mode}:${clean(code)}`;
+    const existing = result.find((line) => `${line.mode}:${clean(line.code || line.name)}` === key);
+    if (existing) {
+      if (liaison) existing.liaison = liaison;
+      if (transferStation) existing.stationCorrespondance = transferStation;
+      continue;
+    }
+
+    result.push({
+      name: code,
+      code,
+      mode,
+      id: mode === "RER" && code === "A" ? "line:IDFM:C01742" : "",
+      ...(liaison ? { liaison } : {}),
+      ...(transferStation ? { stationCorrespondance: transferStation } : {}),
+      source: "correspondance officielle de la ligne 8",
+    });
+  }
+  return result;
+}
+
 async function prim(path, params = {}, useNavitia = false) {
   const prefix = useNavitia ? `${baseUrl}/v2/navitia` : baseUrl;
   const url = new URL(`${prefix}/${path}`);
@@ -259,7 +309,7 @@ async function stationInfo(name) {
 
   if (!passages) throw requests[0].reason;
 
-  const allLines = formatLines(lines || {});
+  const allLines = addOfficialTransfers(station.name, formatLines(lines || {}));
   const connections = allLines.filter((line) => line.code !== "8");
   const serviceStatus = {
     passages: passages ? "disponible" : "indisponible",
