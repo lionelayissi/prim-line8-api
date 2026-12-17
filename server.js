@@ -131,35 +131,84 @@ function formatStopPoints(data) {
     id: point.id || "",
     coordinates: point.coord || null,
     equipments: point.equipments || [],
+    accessWays: (point.access_points || []).map((way) => ({
+      name: way.name || "",
+      code: way.access_point_code || "",
+      id: way.id || "",
+      isEntrance: way.is_entrance ?? null,
+      isExit: way.is_exit ?? null,
+      signpostedAs: way.signposted_as || "",
+      reverseSignpostedAs: way.reversed_signposted_as || "",
+      pathwayMode: way.pathway_mode ?? null,
+      stairs: way.stair_count ?? null,
+      lengthCm: way.length ?? null,
+      walkingTimeSeconds: way.traversal_time ?? null,
+    })),
   }));
 }
 
-function formatEquipmentReports(data) {
-  const reports = data.equipment_reports || [];
-  return reports.flatMap((report) => (report.stop_area_equipments || []).map((item) => ({
-    station: item.stop_area?.name || "",
-    equipments: (item.equipment_details || []).map((equipment) => ({
-      name: equipment.name || "",
-      type: equipment.embedded_type || "",
-      status: equipment.current_availability?.status || "",
-      cause: text(equipment.current_availability?.cause?.label),
-      effect: text(equipment.current_availability?.effect?.label),
-      periods: equipment.current_availability?.periods || [],
-    })),
-  })));
+function formatStationExits(points, accessPoints) {
+  const ways = formatStopPoints(points).flatMap((point) => point.accessWays)
+    .filter((way) => way.isExit === true);
+  if (ways.length) return ways;
+
+  // L'endpoint access_points donne le nom et le code, mais pas toujours le sens entrée/sortie.
+  return formatAccessPoints(accessPoints).map((point) => ({
+    ...point,
+    classification: "accès répertorié; entrée ou sortie non précisée par la source",
+  }));
 }
 
-function formatIncidents(data) {
-  return (data.disruptions || []).map((item) => ({
+function disruptionLinks(objects) {
+  return objects.flatMap((object) => (object.links || [])
+    .filter((link) => link.type === "disruption" || link.rel === "disruptions")
+    .map((link) => link.id));
+}
+
+function parisNowKey() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Paris",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}${values.month}${values.day}T${values.hour}${values.minute}${values.second}`;
+}
+
+function isNotExpired(item) {
+  const end = item.application_periods?.[0]?.end || "";
+  return !end || end >= parisNowKey();
+}
+
+function formatIncidents(data, stationId) {
+  const reports = (data.line_reports || []).filter((report) => report.line?.id === navitiaLine);
+  const stationReports = reports.filter((report) =>
+    (report.pt_objects || []).some((object) =>
+      object.id === stationId || object.stop_area?.id === stationId
+    )
+  );
+  const relevantIds = new Set([
+    ...disruptionLinks(reports.map((report) => report.line)),
+    ...disruptionLinks(stationReports.flatMap((report) => report.pt_objects || [])),
+  ]);
+
+  return (data.disruptions || [])
+    .filter((item) => relevantIds.has(item.id) && isNotExpired(item))
+    .map((item) => ({
     id: item.id || "",
     cause: text(item.cause),
     severity: text(item.severity?.name),
     start: item.application_periods?.[0]?.begin || "",
     end: item.application_periods?.[0]?.end || "",
     messages: [...new Set((item.messages || []).map((message) =>
-      (message.text || "").replace(/<\/?p>/g, "").trim()
+      (message.text || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "").trim()
     ).filter(Boolean))],
-  }));
+    }));
 }
 
 async function stationInfo(name) {
@@ -169,13 +218,12 @@ async function stationInfo(name) {
   const requests = await Promise.allSettled([
     getPassages(),
     prim(`${stationUri}`, { depth: "2" }, true),
-    prim(`${stationUri}/stop_points`, { count: "100" }, true),
+    prim(`${stationUri}/stop_points`, { count: "100", depth: "2" }, true),
     prim(`${stationUri}/lines`, { count: "100" }, true),
     prim(`${stationUri}/access_points`, { count: "100" }, true),
     prim(`line_reports/${stationUri}/line_reports`, { count: "100" }, true),
-    prim(`${stationUri}/equipment_reports`, { count: "100" }, true),
   ]);
-  const [passages, details, points, lines, accessPoints, traffic, equipment] = requests.map((result) =>
+  const [passages, details, points, lines, accessPoints, traffic] = requests.map((result) =>
     result.status === "fulfilled" ? result.value : null
   );
 
@@ -190,13 +238,13 @@ async function stationInfo(name) {
     correspondances: lines ? "disponible" : "indisponible",
     sorties: accessPoints ? "disponible" : "indisponible",
     incidents: traffic ? "disponible" : "indisponible",
-    equipements: equipment ? "disponible" : "indisponible",
+    equipements: points ? "disponibles sur les points d’arrêt (état temps réel non fourni)" : "indisponibles",
   };
   const dataErrors = requests
     .map((result, index) => ({ result, index }))
     .filter(({ result }) => result.status === "rejected")
     .map(({ result, index }) => ({
-      source: ["passages", "station", "pointsArret", "correspondances", "sorties", "incidents", "equipements"][index],
+      source: ["passages", "station", "pointsArret", "correspondances", "sorties", "incidents"][index],
       message: result.reason?.message || "La source n'a pas répondu.",
     }));
 
@@ -212,13 +260,18 @@ async function stationInfo(name) {
     lignesDesservantLaStation: allLines,
     correspondances: connections,
     pointsArret: formatStopPoints(points || {}),
-    sorties: formatAccessPoints(accessPoints || {}),
-    equipementsEtAccessibilite: formatEquipmentReports(equipment || {}),
+    accesStation: formatAccessPoints(accessPoints || {}),
+    sorties: formatStationExits(points || {}, accessPoints || {}),
+    equipementsEtAccessibilite: formatStopPoints(points || {}).map((point) => ({
+      pointArret: point.name,
+      id: point.id,
+      equipements: point.equipments,
+    })),
     departures: departuresFor(passages, station.name),
-    incidents: formatIncidents(traffic || {}),
+    incidents: formatIncidents(traffic || {}, station.id),
     disponibiliteDesDonnees: serviceStatus,
     erreursDeSources: dataErrors,
-    note: "La réponse rassemble les informations publiées par PRIM/Navitia. Une liste vide signifie que la source n'a pas fourni ces données pour cette station.",
+    note: "Les informations d’accès et d’équipement dépendent du détail publié par PRIM/Navitia. Les incidents sont limités à la ligne 8 et à cette station lorsque la source établit ce lien.",
   };
 }
 
