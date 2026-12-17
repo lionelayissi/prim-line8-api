@@ -141,7 +141,6 @@ function departuresFor(data, wanted) {
           const station = text(call.StopPointName);
           if (clean(station) !== clean(wanted)) continue;
 
-          // Une arrivée au terminus n'est pas un départ depuis cette station.
           const time = call.ExpectedDepartureTime;
           if (!time || clean(destination) === clean(station)) continue;
 
@@ -235,14 +234,12 @@ function formatStationExits(points, accessPoints) {
       const currentTime = current?.walkingTimeSeconds ?? Infinity;
       const newTime = way.walkingTimeSeconds ?? Infinity;
 
-      // Une même entrée peut être reliée à plusieurs quais : on ne garde qu'une fiche.
       if (!current || newTime < currentTime) uniqueWays.set(key, way);
     }
 
     return [...uniqueWays.values()];
   }
 
-  // L'endpoint access_points donne le nom et le code, mais pas toujours le sens entrée/sortie.
   return formatAccessPoints(accessPoints).map((point) => ({
     ...point,
     classification: "accès répertorié; entrée ou sortie non précisée par la source",
@@ -250,9 +247,12 @@ function formatStationExits(points, accessPoints) {
 }
 
 function disruptionLinks(objects) {
-  return objects.flatMap((object) => (object.links || [])
-    .filter((link) => link.type === "disruption" || link.rel === "disruptions")
-    .map((link) => link.id));
+  return objects.flatMap((object) => {
+    const details = object[object.embedded_type] || {};
+    return [...(object.links || []), ...(details.links || [])]
+      .filter((link) => link.type === "disruption" || link.rel === "disruptions")
+      .map((link) => link.id);
+  });
 }
 
 function parisNowKey() {
@@ -275,29 +275,34 @@ function isNotExpired(item) {
   return !end || end >= parisNowKey();
 }
 
-function formatIncidents(data, stationId) {
+function formatIncidents(data) {
   const reports = (data.line_reports || []).filter((report) => report.line?.id === navitiaLine);
-  const stationReports = reports.filter((report) =>
-    (report.pt_objects || []).some((object) =>
-      object.id === stationId || object.stop_area?.id === stationId
-    )
-  );
-  const relevantIds = new Set([
-    ...disruptionLinks(reports.map((report) => report.line)),
-    ...disruptionLinks(stationReports.flatMap((report) => report.pt_objects || [])),
-  ]);
+  const relevantIds = new Set(reports.flatMap((report) => [
+    ...disruptionLinks([report.line || {}]),
+    ...disruptionLinks(report.pt_objects || []),
+  ]));
 
   return (data.disruptions || [])
     .filter((item) => relevantIds.has(item.id) && isNotExpired(item))
     .map((item) => ({
-    id: item.id || "",
-    cause: text(item.cause),
-    severity: text(item.severity?.name),
-    start: item.application_periods?.[0]?.begin || "",
-    end: item.application_periods?.[0]?.end || "",
-    messages: [...new Set((item.messages || []).map((message) =>
-      (message.text || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "").trim()
-    ).filter(Boolean))],
+      id: item.id || "",
+      cause: text(item.cause),
+      severity: text(item.severity?.name),
+      start: item.application_periods?.[0]?.begin || "",
+      end: item.application_periods?.[0]?.end || "",
+      messages: [...new Set((item.messages || []).map((message) =>
+        (message.text || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "").trim()
+      ).filter(Boolean))],
+      objetsImpactes: [...new Map(reports.flatMap((report) => (report.pt_objects || [])
+        .filter((object) => disruptionLinks([object]).includes(item.id))
+        .map((object) => {
+          const details = object[object.embedded_type] || {};
+          return [object.id, {
+            name: details.name || object.name || "",
+            id: object.id || "",
+            type: object.embedded_type || "",
+          }];
+        }))).values()],
     }));
 }
 
@@ -315,7 +320,7 @@ async function stationInfo(name) {
     prim(`${stationUri}/stop_points`, { count: "100", depth: "2" }, true),
     prim(`${stationUri}/lines`, { count: "100" }, true),
     prim(`${stationUri}/access_points`, { count: "100" }, true),
-    prim(`line_reports/${stationUri}/line_reports`, { count: "100" }, true),
+    prim(`line_reports/lines/${encodeURIComponent(navitiaLine)}/line_reports`, { count: "100" }, true),
   ]);
   const [passages, details, points, lines, accessPoints, traffic] = requests.map((result) =>
     result.status === "fulfilled" ? result.value : null
@@ -362,10 +367,9 @@ async function stationInfo(name) {
       equipements: point.equipments,
     })),
     departures: departuresFor(passages, station.name),
-    incidents: formatIncidents(traffic || {}, station.id),
+    incidents: formatIncidents(traffic || {}),
     disponibiliteDesDonnees: serviceStatus,
     erreursDeSources: dataErrors,
-    note: "Les informations d’accès et d’équipement dépendent du détail publié par PRIM/Navitia. Les incidents sont limités à la ligne 8 et à cette station lorsque la source établit ce lien.",
   };
 
   if (!dataErrors.some((item) => item.message.includes("code 429"))) {
