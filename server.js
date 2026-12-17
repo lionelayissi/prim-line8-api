@@ -226,7 +226,21 @@ function formatStopPoints(data) {
 function formatStationExits(points, accessPoints) {
   const ways = formatStopPoints(points).flatMap((point) => point.accessWays)
     .filter((way) => way.isExit === true);
-  if (ways.length) return ways;
+  if (ways.length) {
+    const uniqueWays = new Map();
+
+    for (const way of ways) {
+      const key = way.id || `${way.name}-${way.signpostedAs}`;
+      const current = uniqueWays.get(key);
+      const currentTime = current?.walkingTimeSeconds ?? Infinity;
+      const newTime = way.walkingTimeSeconds ?? Infinity;
+
+      // Une même entrée peut être reliée à plusieurs quais : on ne garde qu'une fiche.
+      if (!current || newTime < currentTime) uniqueWays.set(key, way);
+    }
+
+    return [...uniqueWays.values()];
+  }
 
   // L'endpoint access_points donne le nom et le code, mais pas toujours le sens entrée/sortie.
   return formatAccessPoints(accessPoints).map((point) => ({
