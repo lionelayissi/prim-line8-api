@@ -275,12 +275,23 @@ function isNotExpired(item) {
   return !end || end >= parisNowKey();
 }
 
-function formatIncidents(data) {
+function matchesStation(object, station, stopPointIds) {
+  const details = object[object.embedded_type] || {};
+  return object.id === station.id
+    || details.id === station.id
+    || details.stop_area?.id === station.id
+    || stopPointIds.has(object.id)
+    || stopPointIds.has(details.id);
+}
+
+function formatIncidents(data, station, points) {
   const reports = (data.line_reports || []).filter((report) => report.line?.id === navitiaLine);
-  const relevantIds = new Set(reports.flatMap((report) => [
-    ...disruptionLinks([report.line || {}]),
-    ...disruptionLinks(report.pt_objects || []),
-  ]));
+  const globalIds = new Set(reports.flatMap((report) => disruptionLinks([report.line || {}])));
+  const stopPointIds = new Set((points.stop_points || []).map((point) => point.id));
+  const impactedObjects = reports.flatMap((report) => report.pt_objects || []);
+  const stationObjects = impactedObjects.filter((object) => matchesStation(object, station, stopPointIds));
+  const stationIds = new Set(disruptionLinks(stationObjects));
+  const relevantIds = new Set([...globalIds, ...stationIds]);
 
   return (data.disruptions || [])
     .filter((item) => relevantIds.has(item.id) && isNotExpired(item))
@@ -293,8 +304,9 @@ function formatIncidents(data) {
       messages: [...new Set((item.messages || []).map((message) =>
         (message.text || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "").trim()
       ).filter(Boolean))],
-      objetsImpactes: [...new Map(reports.flatMap((report) => (report.pt_objects || [])
+      objetsImpactes: [...new Map(impactedObjects
         .filter((object) => disruptionLinks([object]).includes(item.id))
+        .filter((object) => globalIds.has(item.id) || matchesStation(object, station, stopPointIds))
         .map((object) => {
           const details = object[object.embedded_type] || {};
           return [object.id, {
@@ -302,7 +314,7 @@ function formatIncidents(data) {
             id: object.id || "",
             type: object.embedded_type || "",
           }];
-        }))).values()],
+        })).values()],
     }));
 }
 
@@ -367,7 +379,7 @@ async function stationInfo(name) {
       equipements: point.equipments,
     })),
     departures: departuresFor(passages, station.name),
-    incidents: formatIncidents(traffic || {}),
+    incidents: formatIncidents(traffic || {}, station, points || {}),
     disponibiliteDesDonnees: serviceStatus,
     erreursDeSources: dataErrors,
   };
