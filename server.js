@@ -2,12 +2,12 @@ import http from "node:http";
 
 const port = process.env.PORT || 3000;
 const lineRef = "STIF:Line::C01378:";
+const navitiaLine = "line:IDFM:C01378";
 const apiKey = process.env.PRIM_API_KEY;
+const baseUrl = "https://prim.iledefrance-mobilites.fr/marketplace";
 
-let passageData = null;
-let passageTime = 0;
-let trafficData = null;
-let trafficTime = 0;
+let passageCache;
+let passageCacheTime = 0;
 
 function sendJson(response, status, data) {
   response.writeHead(status, {
@@ -18,90 +18,64 @@ function sendJson(response, status, data) {
   response.end(JSON.stringify(data, null, 2));
 }
 
-function getText(value) {
-  if (Array.isArray(value)) {
-    return value.map(getText).filter(Boolean).join(" / ");
-  }
-  if (value && typeof value === "object") {
-    return value.value || "";
-  }
+function text(value) {
+  if (Array.isArray(value)) return value.map(text).filter(Boolean).join(" / ");
+  if (value && typeof value === "object") return value.value || value.name || "";
   return value || "";
 }
 
-function cleanName(name) {
-  return name
+function clean(value) {
+  return String(value || "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .trim()
     .toLowerCase();
 }
 
-async function getPassageData() {
-  if (passageData && Date.now() - passageTime < 60_000) {
-    return passageData;
+async function prim(path, params = {}, useNavitia = false) {
+  const prefix = useNavitia ? `${baseUrl}/v2/navitia` : baseUrl;
+  const url = new URL(`${prefix}/${path}`);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") url.searchParams.set(key, value);
   }
-
-  const url = new URL("https://prim.iledefrance-mobilites.fr/marketplace/requete-ligne");
-  url.searchParams.set("LineRef", lineRef);
 
   const response = await fetch(url, {
     headers: { Accept: "application/json", apikey: apiKey },
   });
-
-  if (!response.ok) {
-    throw new Error(`PRIM passages : code ${response.status}`);
-  }
-
-  passageData = await response.json();
-  passageTime = Date.now();
-  return passageData;
+  if (!response.ok) throw new Error(`PRIM ${path} : code ${response.status}`);
+  return response.json();
 }
 
-async function getTrafficData() {
-  if (trafficData && Date.now() - trafficTime < 60_000) {
-    return trafficData;
-  }
-
-  const trafficUrl = "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia/line_reports/lines/line%3AIDFM%3AC01378/line_reports?count=100";
-  const response = await fetch(trafficUrl, {
-    headers: { Accept: "application/json", apikey: apiKey },
-  });
-
-  if (!response.ok) {
-    throw new Error(`PRIM info trafic : code ${response.status}`);
-  }
-
-  trafficData = await response.json();
-  trafficTime = Date.now();
-  return trafficData;
+async function getPassages() {
+  if (passageCache && Date.now() - passageCacheTime < 30_000) return passageCache;
+  passageCache = await prim("requete-ligne", { LineRef: lineRef });
+  passageCacheTime = Date.now();
+  return passageCache;
 }
 
-function getDepartures(data, stationWanted) {
+function departuresFor(data, wanted) {
+  const result = [];
   const deliveries = data.Siri?.ServiceDelivery?.EstimatedTimetableDelivery || [];
-  const departures = [];
 
   for (const delivery of deliveries) {
-    const frames = delivery.EstimatedJourneyVersionFrame || [];
+    for (const frame of delivery.EstimatedJourneyVersionFrame || []) {
+      for (const journey of frame.EstimatedVehicleJourney || []) {
+        const destination = text(journey.DestinationName);
+        for (const call of journey.EstimatedCalls?.EstimatedCall || []) {
+          const station = text(call.StopPointName);
+          if (clean(station) !== clean(wanted)) continue;
 
-    for (const frame of frames) {
-      const journeys = frame.EstimatedVehicleJourney || [];
+          // Une arrivée au terminus n'est pas un départ depuis cette station.
+          const time = call.ExpectedDepartureTime;
+          if (!time || clean(destination) === clean(station)) continue;
 
-      for (const journey of journeys) {
-        const calls = journey.EstimatedCalls?.EstimatedCall || [];
-        const destination = getText(journey.DestinationName);
-
-        for (const call of calls) {
-          const station = getText(call.StopPointName);
-          if (cleanName(station) !== cleanName(stationWanted)) continue;
-
-          const time = call.ExpectedDepartureTime || call.ExpectedArrivalTime;
           const minutes = Math.ceil((Date.parse(time) - Date.now()) / 60_000);
           if (!Number.isFinite(minutes) || minutes < 0) continue;
 
-          departures.push({
+          result.push({
             station,
             destination,
-            stopPointRef: getText(call.StopPointRef),
+            stopPointRef: text(call.StopPointRef),
             time,
             minutes,
             status: call.DepartureStatus || "",
@@ -111,27 +85,141 @@ function getDepartures(data, stationWanted) {
     }
   }
 
-  departures.sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
-  return departures.slice(0, 12);
+  result.sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+  return result.slice(0, 12);
 }
 
-function getTrafficMessages(data) {
-  const disruptions = data.disruptions || [];
+function unwrap(place) {
+  return place.stop_area || place.stop_point || place;
+}
 
-  return disruptions.map((item) => {
-    const messages = (item.messages || [])
-      .map((message) => (message.text || "").replace(/<\/?p>/g, "").trim())
-      .filter(Boolean);
+async function findStation(name) {
+  const data = await prim("places", { q: name, count: "20" }, true);
+  const places = data.places || [];
+  const matches = places
+    .map(unwrap)
+    .filter((item) => item?.id && clean(item.name) === clean(name));
+  const station = matches.find((item) => String(item.id).startsWith("stop_area:"));
+  if (!station) throw new Error(`Station « ${name} » introuvable dans les données PRIM.`);
+  return station;
+}
 
-    return {
-      id: item.id || "",
-      cause: getText(item.cause),
-      severity: getText(item.severity?.name),
-      start: item.application_periods?.[0]?.begin || "",
-      end: item.application_periods?.[0]?.end || "",
-      messages: [...new Set(messages)],
-    };
-  });
+function formatLines(data) {
+  return (data.lines || []).map((line) => ({
+    name: line.name || "",
+    code: line.code || "",
+    mode: text(line.commercial_mode?.name || line.physical_modes?.[0]?.name),
+    id: line.id || "",
+  }));
+}
+
+function formatAccessPoints(data) {
+  return (data.access_points || []).map((point) => ({
+    name: point.name || "",
+    code: point.access_point_code || "",
+    id: point.id || "",
+    coordinates: point.coord || null,
+    isEntrance: point.is_entrance ?? null,
+    isExit: point.is_exit ?? null,
+  }));
+}
+
+function formatStopPoints(data) {
+  return (data.stop_points || []).map((point) => ({
+    name: point.name || "",
+    label: point.label || "",
+    id: point.id || "",
+    coordinates: point.coord || null,
+    equipments: point.equipments || [],
+  }));
+}
+
+function formatEquipmentReports(data) {
+  const reports = data.equipment_reports || [];
+  return reports.flatMap((report) => (report.stop_area_equipments || []).map((item) => ({
+    station: item.stop_area?.name || "",
+    equipments: (item.equipment_details || []).map((equipment) => ({
+      name: equipment.name || "",
+      type: equipment.embedded_type || "",
+      status: equipment.current_availability?.status || "",
+      cause: text(equipment.current_availability?.cause?.label),
+      effect: text(equipment.current_availability?.effect?.label),
+      periods: equipment.current_availability?.periods || [],
+    })),
+  })));
+}
+
+function formatIncidents(data) {
+  return (data.disruptions || []).map((item) => ({
+    id: item.id || "",
+    cause: text(item.cause),
+    severity: text(item.severity?.name),
+    start: item.application_periods?.[0]?.begin || "",
+    end: item.application_periods?.[0]?.end || "",
+    messages: [...new Set((item.messages || []).map((message) =>
+      (message.text || "").replace(/<\/?p>/g, "").trim()
+    ).filter(Boolean))],
+  }));
+}
+
+async function stationInfo(name) {
+  const station = await findStation(name);
+  const stationUri = `stop_areas%2F${encodeURIComponent(station.id)}`;
+
+  const requests = await Promise.allSettled([
+    getPassages(),
+    prim(`${stationUri}`, { depth: "2" }, true),
+    prim(`${stationUri}/stop_points`, { count: "100" }, true),
+    prim(`${stationUri}/lines`, { count: "100" }, true),
+    prim(`${stationUri}/access_points`, { count: "100" }, true),
+    prim(`line_reports/${stationUri}/line_reports`, { count: "100" }, true),
+    prim(`${stationUri}/equipment_reports`, { count: "100" }, true),
+  ]);
+  const [passages, details, points, lines, accessPoints, traffic, equipment] = requests.map((result) =>
+    result.status === "fulfilled" ? result.value : null
+  );
+
+  if (!passages) throw requests[0].reason;
+
+  const allLines = formatLines(lines || {});
+  const connections = allLines.filter((line) => line.code !== "8");
+  const serviceStatus = {
+    passages: passages ? "disponible" : "indisponible",
+    station: details ? "disponible" : "indisponible",
+    pointsArret: points ? "disponible" : "indisponible",
+    correspondances: lines ? "disponible" : "indisponible",
+    sorties: accessPoints ? "disponible" : "indisponible",
+    incidents: traffic ? "disponible" : "indisponible",
+    equipements: equipment ? "disponible" : "indisponible",
+  };
+  const dataErrors = requests
+    .map((result, index) => ({ result, index }))
+    .filter(({ result }) => result.status === "rejected")
+    .map(({ result, index }) => ({
+      source: ["passages", "station", "pointsArret", "correspondances", "sorties", "incidents", "equipements"][index],
+      message: result.reason?.message || "La source n'a pas répondu.",
+    }));
+
+  return {
+    line: "8",
+    station: {
+      name: station.name,
+      label: station.label || details?.stop_areas?.[0]?.label || "",
+      id: station.id,
+      coordinates: station.coord || details?.stop_areas?.[0]?.coord || null,
+      codes: station.codes || details?.stop_areas?.[0]?.codes || [],
+    },
+    lignesDesservantLaStation: allLines,
+    correspondances: connections,
+    pointsArret: formatStopPoints(points || {}),
+    sorties: formatAccessPoints(accessPoints || {}),
+    equipementsEtAccessibilite: formatEquipmentReports(equipment || {}),
+    departures: departuresFor(passages, station.name),
+    incidents: formatIncidents(traffic || {}),
+    disponibiliteDesDonnees: serviceStatus,
+    erreursDeSources: dataErrors,
+    note: "La réponse rassemble les informations publiées par PRIM/Navitia. Une liste vide signifie que la source n'a pas fourni ces données pour cette station.",
+  };
 }
 
 const server = http.createServer(async (request, response) => {
@@ -145,56 +233,36 @@ const server = http.createServer(async (request, response) => {
   }
 
   const url = new URL(request.url, `http://${request.headers.host}`);
-
-  if (url.pathname === "/api/health") {
-    sendJson(response, 200, { ok: true, line: "8" });
-    return;
-  }
-
   if (request.method !== "GET") {
     sendJson(response, 404, { error: "Route introuvable." });
     return;
   }
-
-  if (url.pathname !== "/api/departures" && url.pathname !== "/api/traffic") {
-    sendJson(response, 404, { error: "Route introuvable." });
+  if (url.pathname === "/api/health") {
+    sendJson(response, 200, { ok: true, line: "8" });
+    return;
+  }
+  if (url.pathname !== "/api/station") {
+    sendJson(response, 404, { error: "Utilise /api/station?station=Balard." });
+    return;
+  }
+  if (!apiKey) {
+    sendJson(response, 503, { error: "Ajoute PRIM_API_KEY dans les variables d'environnement." });
     return;
   }
 
-  if (!apiKey) {
-    sendJson(response, 503, { error: "Ajoute ton jeton dans le fichier .env." });
+  const station = url.searchParams.get("station");
+  if (!station) {
+    sendJson(response, 400, { error: "Ajoute le nom de la station dans ?station=." });
     return;
   }
 
   try {
-    if (url.pathname === "/api/traffic") {
-      const data = await getTrafficData();
-      sendJson(response, 200, {
-        line: "8",
-        incidents: getTrafficMessages(data),
-        incidentCount: data.disruptions?.length ?? 0,
-      });
-      return;
-    }
-
-    const station = url.searchParams.get("station");
-    if (!station) {
-      sendJson(response, 400, { error: "Ajoute le nom de la station dans ?station=." });
-      return;
-    }
-
-    const data = await getPassageData();
-    sendJson(response, 200, {
-      line: "8",
-      station,
-      departures: getDepartures(data, station),
-    });
+    sendJson(response, 200, await stationInfo(station));
   } catch (error) {
     sendJson(response, 502, { error: error.message });
   }
 });
 
 server.listen(port, () => {
-  console.log(`Serveur lancé sur http://localhost:${port}`);
+  console.log(`Serveur lancé sur le port ${port}`);
 });
-
